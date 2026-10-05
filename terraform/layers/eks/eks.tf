@@ -12,6 +12,10 @@
 # - AL2023 x86-64 nodes with THP disabled via pre-nodeadm user data: Splunk
 #   documents >= 30% degradation with THP on, and the operator does not
 #   manage node OS settings.
+# - Bottlerocket is available per group (node_os = "bottlerocket"). It is NOT a
+#   drop-in: the module renders cloudinit_pre_nodeadm for AL2023 ONLY, so every
+#   node-prep payload has to be restated as Bottlerocket settings TOML. See
+#   local.bottlerocket_settings below and docs/bottlerocket-nodes.md.
 ###############################################################################
 
 # default_tags do NOT reach EC2 instances or EBS volumes launched from a
@@ -20,6 +24,132 @@
 # EC2 verbatim. hashicorp/terraform-provider-aws#32328. Read them back here
 # so the node groups below can forward them explicitly.
 data "aws_default_tags" "current" {}
+
+###############################################################################
+# Bottlerocket node settings (node_os = "bottlerocket").
+#
+# ⚠ WHY THIS EXISTS AT ALL. terraform-aws-eks decides how to build user data
+# from the ami_type: modules/_user_data/main.tf sets
+#   is_al2023 = startswith(var.ami_type, "AL2023_")
+# and counts the cloudinit_config data source on it. With a BOTTLEROCKET_*
+# ami_type that count is 0, the rendered user data falls back to
+# templates/bottlerocket_user_data.tpl, and the whole optional body of that
+# template is `${bootstrap_extra_args}`. So cloudinit_pre_nodeadm is DROPPED —
+# node-prep.sh, the kubelet NodeConfig and nvme-raid.sh all vanish with NO
+# error and NO warning. The node joins, looks healthy, and silently runs with
+# THP on and no RAID. (pre/post_bootstrap_user_data are documented as "Not
+# used when ami_type = BOTTLEROCKET_*"; the same is true of the cloudinit
+# inputs, which the docs do not say.)
+#
+# Everything below is therefore the Bottlerocket counterpart of the AL2023
+# payloads. Change one, change the other.
+#
+# MINIMUM VERSION: Bottlerocket 1.64.0 (2026-07-27), which is when
+# settings.kernel.hugepages landed. single-process-oom-kill needs 1.39.0 and a
+# Kubernetes 1.32+ variant. The AMI resolves from the SSM parameter
+# /aws/service/bottlerocket/aws-k8s-<ver>/x86_64/latest/image_version, so a
+# fresh cluster gets a current release; pin ami_release_version if you need to
+# hold one.
+###############################################################################
+
+# Mapping, AL2023 payload -> Bottlerocket setting. Rationale lives here rather
+# than in the heredocs below, because those are shipped verbatim in the EC2 user
+# data and there is no reason to put 2 KB of commentary on the wire.
+#
+#   node-prep.sh disable-thp.service  -> settings.kernel.hugepages.transparent
+#       Splunk documents >= 30% indexing and search degradation with THP on.
+#       Bottlerocket's own default is "madvise", not AL2023's "always", so this
+#       is a smaller change than it looks. Needs Bottlerocket >= 1.64.0. defrag
+#       is left unset: it derives from enabled, and "never" maps to "never".
+#
+#   node-prep.sh containerd LimitNOFILE/LimitNPROC
+#                                     -> settings.oci-defaults.resource-limits
+#       The drop-in set these on containerd.service and relied on containers
+#       inheriting them through containerd-shim and runc. These write the rlimit
+#       into the OCI runtime spec directly, which is more precise. Both
+#       soft-limit AND hard-limit are required together or validation fails
+#       (which is also why they cannot be set with dot notation). The
+#       K8s-variant default is already soft 65536 / hard 1048576, clearing
+#       Splunk's documented nofile minimum of 64000; this lifts the soft limit
+#       to the hard one to match the AL2023 nodes.
+#
+#   NodeConfig singleProcessOOMKill    -> settings.kubernetes.single-process-oom-kill
+#       cgroupsv2 otherwise sets memory.oom.group on the container cgroup and
+#       SIGKILLs the WHOLE pod process tree when one search OOMs, so splunkd
+#       dies uncleanly: a SmartStore-corruption vector. Bottlerocket >= 1.39.0,
+#       Kubernetes 1.32+ variants only.
+#
+#   NodeConfig shutdownGracePeriod     -> settings.kubernetes.shutdown-grace-period
+#       Set explicitly rather than inherited. Bottlerocket's AWS default is
+#       150s/30s (sources/shared-defaults/kubernetes-aws-graceful-shutdown.toml)
+#       while the settings reference still documents 0s; the two disagree, so
+#       trust neither and match the AL2023 NodeConfig.
+#
+#   (no AL2023 equivalent)             -> settings.metrics.send-metrics = false
+#       Defaults to TRUE, posting to https://metrics.bottlerocket.aws/v1/metrics
+#       at boot and every six hours. This VPC has no NAT and no route there, so
+#       leaving it on buys nothing but a recurring failure.
+locals {
+  bottlerocket_base_settings = <<-EOT
+    [settings.kernel.hugepages.transparent]
+    enabled = "never"
+
+    [settings.kubernetes]
+    single-process-oom-kill = true
+    shutdown-grace-period = "120s"
+    shutdown-grace-period-for-critical-pods = "30s"
+
+    [settings.oci-defaults.resource-limits.max-open-files]
+    soft-limit = 1048576
+    hard-limit = 1048576
+
+    [settings.oci-defaults.resource-limits.max-processes]
+    soft-limit = 524288
+    hard-limit = 524288
+
+    [settings.metrics]
+    send-metrics = false
+  EOT
+
+  # files/nvme-raid.sh -> settings.bootstrap-commands, for nvme_local_storage
+  # groups.
+  #
+  # init assembles the mdadm RAID-0 and formats it, mounting the array at
+  # /mnt/.ephemeral; bind then rbind-mounts a subdirectory of the array onto
+  # /mnt/k8s-disks, which local-path-provisioner (sok layer) provisions from.
+  # The array is therefore NOT the containerd/kubelet root filesystem, which is
+  # the strategy rejected for AL2023's localStorage: RAID0 below. Binding an
+  # arbitrary /mnt path is explicitly allowed: the apiserver's
+  # allowed_bind_dirs() permits allowed_prefixes = {"/mnt/"} alongside the
+  # package-contributed exact list, excluding only /mnt/.ephemeral.
+  #
+  # mode = "always" because the bind must be re-made on every boot; init is
+  # idempotent and detects an existing array and filesystem. essential = true
+  # so a node with no usable instance store fails loudly instead of silently
+  # handing local-path-provisioner the root EBS volume.
+  #
+  # ⚠ UNVERIFIED: SELinux. The bind is mounted with no context= option and its
+  # subdirectories are created by the apiserver (api_t), so whether a
+  # local-path-provisioner helper pod in container_t can write to
+  # /mnt/k8s-disks has NOT been tested on a live node. Verify that before
+  # pointing sok_indexer_nvme_var_storage at a Bottlerocket indexer group.
+  bottlerocket_nvme_settings = <<-EOT
+
+    [settings.bootstrap-commands.k8s-local-storage]
+    commands = [["apiclient", "ephemeral-storage", "init", "--filesystem", "xfs"], ["apiclient", "ephemeral-storage", "bind", "--dirs", "/mnt/k8s-disks"]]
+    essential = true
+    mode = "always"
+  EOT
+
+  # Per group, because the NVMe block is conditional. AL2023 groups get a value
+  # too; it is simply never passed to the module.
+  bottlerocket_settings = {
+    for name, ng in var.eks_node_groups : name => join("", [
+      local.bottlerocket_base_settings,
+      ng.nvme_local_storage ? local.bottlerocket_nvme_settings : "",
+    ])
+  }
+}
 
 module "eks" {
   source = "terraform-aws-modules/eks/aws"
@@ -125,7 +255,7 @@ module "eks" {
 
   eks_managed_node_groups = {
     for name, ng in var.eks_node_groups : name => {
-      ami_type       = "AL2023_x86_64_STANDARD"
+      ami_type       = ng.node_os == "bottlerocket" ? "BOTTLEROCKET_x86_64" : "AL2023_x86_64_STANDARD"
       instance_types = [ng.instance_type]
       # Per group (default ON_DEMAND). Keep stateful indexers on-demand; Spot suits
       # a throwaway dev pool. Replaces the old global use_spot toggle.
@@ -152,7 +282,10 @@ module "eks" {
 
       launch_template_tags = data.aws_default_tags.current.tags
 
-      cloudinit_pre_nodeadm = concat(
+      # AL2023 ONLY. Null on Bottlerocket, where the module would accept this
+      # and then silently discard it (see local.bottlerocket_settings above);
+      # null makes that explicit rather than leaving a decoy in the plan.
+      cloudinit_pre_nodeadm = ng.node_os == "bottlerocket" ? null : concat(
         [
           {
             content_type = "text/x-shellscript; charset=\"us-ascii\""
@@ -201,6 +334,13 @@ module "eks" {
           }
         ] : []
       )
+
+      # BOTTLEROCKET ONLY. The module interpolates this straight into
+      # templates/bottlerocket_user_data.tpl, and EKS merges its own
+      # [settings.kubernetes] cluster block in (enable_bootstrap_user_data is
+      # false, which is correct for a managed group on an EKS-provided AMI).
+      # Null on AL2023, where the template is never used.
+      bootstrap_extra_args = ng.node_os == "bottlerocket" ? local.bottlerocket_settings[name] : null
 
       # IMDSv2 is enforced on this account; hop limit must be 2 so the EKS
       # image credential provider (running inside the container runtime) can

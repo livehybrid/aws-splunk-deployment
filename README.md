@@ -79,6 +79,7 @@ cluster against an existing control plane ([docs](docs/edge-processor.md)).
 - [Security & TLS](docs/security.md), SmartStore TLS, the SOK secrets, and the cert-management options (including AWS Private CA)
 - [CI / GitHub Actions](docs/ci.md), the SOK start/stop/checks/deploy/docs workflows
 - [Edge Processor](docs/edge-processor.md), the optional ep layer: Edge Processor instances on EKS behind NLBs
+- [Bottlerocket nodes](docs/bottlerocket-nodes.md), running node groups on Bottlerocket instead of AL2023
 
 **Kubernetes (SOK)**
 

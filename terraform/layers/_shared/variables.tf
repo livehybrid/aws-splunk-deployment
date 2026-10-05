@@ -501,7 +501,7 @@ variable "eks_vpc_name_tag" {
 }
 
 variable "eks_node_groups" {
-  description = "Managed node groups, keyed by name. Splunk Enterprise images are x86-64 only and Splunk 10 requires AVX, no Graviton. Indexer nodes should be on-demand (no Spot for stateful pods). Set role to pin a group to a Splunk role via a label + NoSchedule taint (e.g. \"indexer\"); empty = general pool. Set nvme_local_storage = true on instance families with NVMe instance-store (e.g. i7i) to assemble drives into a RAID-0 at /mnt/k8s-disks on boot."
+  description = "Managed node groups, keyed by name. Splunk Enterprise images are x86-64 only and Splunk 10 requires AVX, no Graviton. Indexer nodes should be on-demand (no Spot for stateful pods). Set role to pin a group to a Splunk role via a label + NoSchedule taint (e.g. \"indexer\"); empty = general pool. Set nvme_local_storage = true on instance families with NVMe instance-store (e.g. i7i) to assemble drives into a RAID-0 at /mnt/k8s-disks on boot. Set node_os = \"bottlerocket\" to run the group on Bottlerocket instead of AL2023."
   type = map(object({
     instance_type = string
     # Optional fallback pool. A spot request pinned to ONE instance type is
@@ -527,7 +527,26 @@ variable "eks_node_groups" {
     # reclaimed node takes its hot buckets with it, and at RF=1/SF=1 there is
     # no replica to recover from. Changing this REPLACES the node group.
     capacity_type = optional(string, "ON_DEMAND")
+    # "al2023" (default) or "bottlerocket". Per group, so the general pools can
+    # move while stateful groups stay put, and so a bad roll is contained.
+    #
+    # The two use COMPLETELY DIFFERENT node-configuration mechanisms and the
+    # module will not warn you: terraform-aws-eks only renders
+    # cloudinit_pre_nodeadm when ami_type starts with "AL2023_", so on
+    # Bottlerocket the THP/ulimit script, the kubelet NodeConfig and the NVMe
+    # RAID script are all DROPPED SILENTLY. eks.tf therefore feeds Bottlerocket
+    # groups an equivalent settings TOML through bootstrap_extra_args instead.
+    # Keep the two in step: anything added to files/node-prep.sh or the
+    # NodeConfig part needs its counterpart in local.bottlerocket_settings.
+    #
+    # Changing this on an existing group REPLACES the node group.
+    node_os = optional(string, "al2023")
   }))
+
+  validation {
+    condition     = alltrue([for ng in var.eks_node_groups : contains(["al2023", "bottlerocket"], ng.node_os)])
+    error_message = "node_os must be \"al2023\" or \"bottlerocket\"."
+  }
   default = {
     general-a = {
       instance_type     = "t3.xlarge"

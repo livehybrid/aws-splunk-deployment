@@ -53,6 +53,7 @@ nav:
     - Security & TLS: security.md
     - CI / GitHub Actions: ci.md
     - Edge Processor: edge-processor.md
+    - Bottlerocket nodes: bottlerocket-nodes.md
   - Kubernetes (SOK):
     - Overview: kubernetes-sok-overview.md
     - Operations runbook: kubernetes-sok-runbook.md
