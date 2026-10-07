@@ -87,6 +87,15 @@ locals {
   # happens here so no tfvars need to know about ECR paths.
   stoker_image        = local.ecr_cache ? "${local.ecr_registry}/docker-public/${trimprefix(var.sok_stoker_image, "ghcr.io/")}" : var.sok_stoker_image
   stoker_worker_image = local.ecr_cache ? "${local.ecr_registry}/docker-public/${trimprefix(var.sok_stoker_worker_image, "ghcr.io/")}" : var.sok_stoker_worker_image
+
+  # Pack source: a prefix of the APPS bucket (appframework.tf discovers it), so
+  # packs outlive the nightly teardown that takes the /data PVC with it.
+  # server/packsource.py reads s3:// via boto3 (server/requirements.txt pins
+  # boto3>=1.34, so it is in the image) and takes credentials from the ordinary
+  # boto3 chain, which is what makes IRSA work with no code change.
+  stoker_pack_prefix  = trim(var.sok_stoker_pack_source_prefix, "/")
+  stoker_pack_enabled = local.stoker_enabled && local.stoker_pack_prefix != ""
+  stoker_pack_source  = local.stoker_pack_enabled ? "s3://${data.aws_s3_bucket.apps.bucket}/${local.stoker_pack_prefix}/" : ""
 }
 
 # /data holds the SQLite file, content-addressed bundle tarballs and git clones.
@@ -149,6 +158,12 @@ resource "kubernetes_service_account_v1" "stoker" {
     name      = "stoker-driver"
     namespace = local.namespace
     labels    = local.stoker_labels
+
+    # IRSA for the pack source (see aws_iam_role.stoker_packs below). Absent
+    # when no pack prefix is set, so the pod gets no AWS identity at all.
+    annotations = local.stoker_pack_enabled ? {
+      "eks.amazonaws.com/role-arn" = aws_iam_role.stoker_packs[0].arn
+    } : {}
   }
 
   depends_on = [kubernetes_namespace_v1.splunk]
@@ -208,6 +223,120 @@ resource "kubernetes_role_binding_v1" "stoker" {
     name      = one(kubernetes_service_account_v1.stoker[*].metadata[0].name)
     namespace = local.namespace
   }
+}
+
+###############################################################################
+# IRSA for the pack source: read (and optionally write) ONE prefix of the apps
+# bucket, as the stoker-driver ServiceAccount.
+#
+# WHY THE APPS BUCKET rather than a new one: it is already persistent (account
+# layer, prevent_destroy), already SSE-KMS with the workspace key, already
+# allowed through the S3 gateway endpoint policy (account/vpc_default_ep.tf), and
+# already the place this estate keeps "artefacts that must outlive the cluster".
+# A fourth bucket would need all four of those again for a handful of tarballs.
+#
+# SCOPED TO THE PREFIX, not the bucket. s3:ListBucket carries an s3:prefix
+# condition and the object statements are limited to <prefix>/*, so a compromised
+# Stoker cannot enumerate or read the Splunk app packages sitting next to it in
+# the same bucket. Keep it that way: widening this to the bucket root hands
+# Stoker every app in the estate.
+#
+# NO egress change needed: splunk-egress-isolation already allows TCP :443 to
+# anywhere for S3/STS/KMS (networkpolicy.tf), which covers both the gateway
+# endpoint and STS for AssumeRoleWithWebIdentity.
+###############################################################################
+
+data "aws_iam_policy_document" "stoker_packs_trust" {
+  count = local.stoker_pack_enabled ? 1 : 0
+
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    effect  = "Allow"
+
+    principals {
+      type        = "Federated"
+      identifiers = [local.oidc_provider_arn]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_provider}:sub"
+      values   = ["system:serviceaccount:${local.namespace}:stoker-driver"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "${local.oidc_provider}:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+  }
+}
+
+data "aws_iam_policy_document" "stoker_packs" {
+  count = local.stoker_pack_enabled ? 1 : 0
+
+  # Listing is how packsource.py enumerates packs, so it is required, but the
+  # s3:prefix condition keeps it to Stoker's own prefix. GetBucketLocation takes
+  # no prefix (it is a bucket-level call boto3 may make to resolve the region).
+  statement {
+    sid       = "StokerPacksList"
+    actions   = ["s3:ListBucket"]
+    resources = [data.aws_s3_bucket.apps.arn]
+
+    condition {
+      test     = "StringLike"
+      variable = "s3:prefix"
+      values   = ["${local.stoker_pack_prefix}/*", local.stoker_pack_prefix]
+    }
+  }
+
+  statement {
+    sid       = "StokerPacksLocation"
+    actions   = ["s3:GetBucketLocation"]
+    resources = [data.aws_s3_bucket.apps.arn]
+  }
+
+  statement {
+    sid       = "StokerPacksRead"
+    actions   = ["s3:GetObject"]
+    resources = ["${data.aws_s3_bucket.apps.arn}/${local.stoker_pack_prefix}/*"]
+  }
+
+  # Write is opt-in. See sok_stoker_pack_source_write: the bucket policy's
+  # DenyUnencrypted/DenyWrongKMS statements may reject packsource.py's
+  # header-less put_object regardless of this grant.
+  dynamic "statement" {
+    for_each = var.sok_stoker_pack_source_write ? [1] : []
+    content {
+      sid       = "StokerPacksWrite"
+      actions   = ["s3:PutObject", "s3:AbortMultipartUpload", "s3:ListMultipartUploadParts"]
+      resources = ["${data.aws_s3_bucket.apps.arn}/${local.stoker_pack_prefix}/*"]
+    }
+  }
+
+  # Decrypt/DescribeKey to read SSE-KMS objects; GenerateDataKey only to write
+  # them. Same workspace key the apps bucket defaults to (account/apps.tf).
+  statement {
+    sid = "StokerPacksKms"
+    actions = concat(
+      ["kms:Decrypt", "kms:DescribeKey"],
+      var.sok_stoker_pack_source_write ? ["kms:GenerateDataKey"] : [],
+    )
+    resources = [data.aws_kms_alias.smartstore.target_key_arn]
+  }
+}
+
+resource "aws_iam_role" "stoker_packs" {
+  count              = local.stoker_pack_enabled ? 1 : 0
+  name               = "splunk-sok-${local.environment}-stoker-packs"
+  assume_role_policy = data.aws_iam_policy_document.stoker_packs_trust[0].json
+}
+
+resource "aws_iam_role_policy" "stoker_packs" {
+  count  = local.stoker_pack_enabled ? 1 : 0
+  name   = "packs"
+  role   = aws_iam_role.stoker_packs[0].id
+  policy = data.aws_iam_policy_document.stoker_packs[0].json
 }
 
 ###############################################################################
@@ -384,6 +513,34 @@ resource "kubernetes_deployment_v1" "stoker" {
             value = "splunk-sok/role=stoker:NoSchedule"
           }
 
+          # Pack source. packsource.py registers packs from here at boot, which
+          # is what makes a rebuilt deployment come back with its packs. Only
+          # set when a prefix is configured, so an unset prefix leaves
+          # Stoker with no S3 behaviour at all.
+          #
+          # AWS_REGION is set explicitly rather than left to the pod identity
+          # webhook: boto3.client("s3") with no region resolvable raises
+          # NoRegionError, and that would surface as a pack source that silently
+          # never loads rather than as an obvious credentials problem.
+          dynamic "env" {
+            for_each = local.stoker_pack_enabled ? {
+              STOKER_PACK_SOURCE = local.stoker_pack_source
+              AWS_REGION         = var.region
+            } : {}
+            content {
+              name  = env.key
+              value = env.value
+            }
+          }
+
+          dynamic "env" {
+            for_each = local.stoker_pack_enabled && var.sok_stoker_pack_source_write ? { STOKER_PACK_SOURCE_WRITE = "1" } : {}
+            content {
+              name  = env.key
+              value = env.value
+            }
+          }
+
           # Worker-pod resource requests for the seeded k8s-local fleet. With
           # none of these set, worker Jobs carry NO resources block at all, the
           # scheduler has no signal, and a large fleet packs unpredictably --
@@ -503,6 +660,17 @@ resource "terraform_data" "stoker_guard" {
     precondition {
       condition     = local.stoker_enabled || !contains(var.sok_web_external_components, "stoker")
       error_message = "sok_web_external_components includes \"stoker\" but sok_enable_stoker is false, so no stoker Service exists to route to. Set sok_enable_stoker = true, or drop \"stoker\" from the component list."
+    }
+
+    # The pack prefix must not be one the operator installs from. Pack tarballs
+    # under an appSource prefix make the App Framework try to install them as
+    # Splunk apps on every tier that reads it.
+    precondition {
+      condition = !local.stoker_pack_enabled || !contains(
+        [for src in local.app_sources : trim(src.location, "/")],
+        local.stoker_pack_prefix
+      )
+      error_message = "sok_stoker_pack_source_prefix (\"${local.stoker_pack_prefix}/\") is also an App-Framework appSource prefix, so the operator would try to install Stoker pack tarballs as Splunk apps. Pick a prefix no appSource uses."
     }
   }
 }

@@ -419,6 +419,46 @@ variable "sok_stoker_storage" {
   default     = "5Gi"
 }
 
+variable "sok_stoker_pack_source_prefix" {
+  description = <<-EOT
+    Prefix in the APPS bucket that Stoker uses as its pack source
+    (STOKER_PACK_SOURCE = s3://<apps bucket>/<this>). One .tar.gz per pack, the
+    same archive format Stoker's Download/Upload pack already speaks, so packs
+    survive the nightly teardown that wipes the /data PVC and come back on the
+    next boot.
+
+    Empty disables the pack source entirely: no IRSA role, no annotation on the
+    stoker-driver ServiceAccount, no S3 env vars.
+
+    ⚠ Must NOT collide with an App-Framework prefix (idx-apps/, sh-apps/,
+    shc-apps/, cm-apps/ and any app_location). The operator installs everything
+    under those as Splunk apps, and a pack tarball is not a Splunk app. The
+    terraform_data.stoker_guard precondition fails the plan if it does.
+  EOT
+  type        = string
+  default     = "stoker-packs/"
+}
+
+variable "sok_stoker_pack_source_write" {
+  description = <<-EOT
+    Also let Stoker PUSH packs back to the pack source
+    (STOKER_PACK_SOURCE_WRITE=1), so a pack built or uploaded in the UI is
+    exported to S3 and survives a rebuild. Adds s3:PutObject and
+    kms:GenerateDataKey to the role.
+
+    Default false, and not purely for least privilege: the apps bucket policy
+    (modules/s3_bucket_policy, DenyUnencrypted + DenyWrongKMS) denies PutObject
+    on a StringNotEquals against the SSE request headers, and Stoker's
+    server/packsource.py calls put_object() with no ServerSideEncryption or
+    SSEKMSKeyId. Whether a header-less PUT is denied depends on whether S3
+    populates those condition keys from the bucket's default encryption, which
+    is NOT settled here. Turn this on, upload a pack, and check for AccessDenied
+    before relying on it. See docs/apps.md.
+  EOT
+  type        = bool
+  default     = false
+}
+
 variable "available_sites" {
   default = "site1,site2"
 }
