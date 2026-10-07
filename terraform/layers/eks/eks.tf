@@ -141,12 +141,42 @@ locals {
     mode = "always"
   EOT
 
+  # Admin host container, for the SSH jump-host route to a private or
+  # CIDR-restricted EKS API (see eks_bottlerocket_admin_ssh_keys).
+  #
+  # Bottlerocket ships NO sshd and no shell, so SSH-over-SSM
+  # (AWS-StartSSHSession) has nothing to connect to and simply HANGS: that
+  # document only proxies TCP to :22. Enabling the admin container puts an sshd
+  # on :22 in the host network namespace, which makes it work again.
+  #
+  # Keys go in user-data rather than via an EC2 key pair: the container reads
+  # IMDS (the instance's key pair) ONLY when its user-data is unset, so this way
+  # the node groups need no key_name and nobody has to hold a private key. The
+  # JSON shape is the admin container's own ("Authenticating with the Admin
+  # Container" in bottlerocket-admin-container).
+  #
+  # `source` is deliberately NOT set, so the image keeps the variant default of
+  # the regional private registry (328549459982.dkr.ecr.<region>.amazonaws.com),
+  # which the existing ECR endpoints already reach with no internet egress.
+  #
+  # Built unconditionally and selected below: a heredoc cannot be the true arm
+  # of a ternary (the terminator ends the expression before the colon).
+  bottlerocket_admin_block = <<-EOT
+
+    [settings.host-containers.admin]
+    enabled = true
+    user-data = "${base64encode(jsonencode({ ssh = { "authorized-keys" = var.eks_bottlerocket_admin_ssh_keys } }))}"
+  EOT
+
+  bottlerocket_admin_settings = length(var.eks_bottlerocket_admin_ssh_keys) > 0 ? local.bottlerocket_admin_block : ""
+
   # Per group, because the NVMe block is conditional. AL2023 groups get a value
   # too; it is simply never passed to the module.
   bottlerocket_settings = {
     for name, ng in var.eks_node_groups : name => join("", [
       local.bottlerocket_base_settings,
       ng.nvme_local_storage ? local.bottlerocket_nvme_settings : "",
+      local.bottlerocket_admin_settings,
     ])
   }
 }

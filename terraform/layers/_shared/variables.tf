@@ -540,6 +540,32 @@ variable "eks_vpc_name_tag" {
   default     = ""
 }
 
+variable "eks_bottlerocket_admin_ssh_keys" {
+  description = <<-EOT
+    SSH public keys authorised on Bottlerocket nodes. A non-empty list enables
+    the Bottlerocket ADMIN host container (disabled by default) and injects the
+    keys into it; empty keeps every node with no SSH server at all.
+
+    This exists for the jump-host route to a private/CIDR-restricted EKS API:
+      ssh -D 1080 -o ProxyCommand="aws ssm start-session --target %h \
+        --document-name AWS-StartSSHSession --parameters portNumber=%p" ec2-user@<id>
+    then point k8s_proxy_url at socks5://127.0.0.1:1080.
+
+    WHY KEYS HERE rather than an EC2 key pair: the admin container reads keys
+    from IMDS (the instance's key pair) only when its user-data is unset, so
+    supplying them directly avoids adding a key pair to the node groups and
+    avoids a private key anyone has to hold. Public keys only; they land in EC2
+    user data, which is readable by anyone with ec2:DescribeInstanceAttribute.
+
+    ⚠ This is a real reduction in the security posture that makes Bottlerocket
+    worth choosing: it puts an sshd on every Bottlerocket node. Leave it empty
+    unless the tunnel is actually needed, and prefer narrowing it to the groups
+    you jump through. AL2023 groups ignore it entirely.
+  EOT
+  type        = list(string)
+  default     = []
+}
+
 variable "eks_node_groups" {
   description = "Managed node groups, keyed by name. Splunk Enterprise images are x86-64 only and Splunk 10 requires AVX, no Graviton. Indexer nodes should be on-demand (no Spot for stateful pods). Set role to pin a group to a Splunk role via a label + NoSchedule taint (e.g. \"indexer\"); empty = general pool. Set nvme_local_storage = true on instance families with NVMe instance-store (e.g. i7i) to assemble drives into a RAID-0 at /mnt/k8s-disks on boot. Set node_os = \"bottlerocket\" to run the group on Bottlerocket instead of AL2023."
   type = map(object({

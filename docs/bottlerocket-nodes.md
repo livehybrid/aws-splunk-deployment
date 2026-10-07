@@ -129,32 +129,93 @@ local-path-provisioner the root volume.
     a live node**. Verify this before pointing
     `sok_indexer_nvme_var_storage` at a Bottlerocket indexer group.
 
-## Checking it worked
+## Getting a shell, and SSH
 
-Bottlerocket has no shell on the host. Use the control container over SSM
-(enabled by default, and `AmazonSSMManagedInstanceCore` is already on the node
-role):
+!!! warning "SSH over SSM hangs by default"
+
+    Bottlerocket ships **no SSH server and no shell**: "To improve security,
+    there's no SSH server in a Bottlerocket image, and not even a shell."
+    `AWS-StartSSHSession` only proxies TCP to port 22, so with nothing
+    listening it stalls with no error. Any `ssh -o ProxyCommand=...
+    AWS-StartSSHSession` command that worked against AL2023 will appear to
+    hang here.
+
+Use a plain session instead, with no `--document-name`. It lands in the
+**control** host container, which is enabled by default and runs the SSM agent
+(`AmazonSSMManagedInstanceCore` is already on the node role):
 
 ```sh
 aws ssm start-session --target <instance-id> --region eu-west-2
 ```
 
-Then from the control container:
+From there, `apiclient` manages the host and `enter-admin-container` gets a
+full shell on demand without any of the settings below.
+
+### Re-enabling SSH for a jump host
+
+The reason to want SSH back is usually tunnelling to a private or
+CIDR-restricted EKS API, which is what `k8s_proxy_url` consumes. Set:
+
+```hcl
+eks_bottlerocket_admin_ssh_keys = ["ssh-ed25519 AAAA... you@example.com"]
+```
+
+That enables the **admin** host container (off by default) and injects the keys
+into it, putting an sshd on :22 in the host network namespace. The keys go in
+the container's `user-data` rather than via an EC2 key pair, because the
+container reads IMDS only when that user-data is unset: no `key_name` on the
+node groups, and no private key for anyone to hold. Then the familiar form
+works again:
+
+```sh
+ssh -D 1080 -o ProxyCommand="aws ssm start-session --target %h \
+  --document-name AWS-StartSSHSession --parameters portNumber=%p" \
+  ec2-user@<instance-id>
+```
+
+```hcl
+k8s_proxy_url = "socks5://127.0.0.1:1080"
+```
+
+Leave the list empty unless you need it. An sshd on every node gives back a
+good part of why Bottlerocket is worth picking, and the no-SSH alternative for
+a single endpoint is `AWS-StartPortForwardingSessionToRemoteHost`, which needs
+no admin container at all.
+
+## Checking it worked
+
+From the control container:
 
 ```sh
 # The settings that actually applied, including the EKS-merged cluster block
 apiclient get settings.kernel.hugepages settings.kubernetes settings.oci-defaults settings.metrics
 
-# THP as the kernel sees it
-apiclient exec admin cat /sys/kernel/mm/transparent_hugepage/enabled
+# Version, if a setting appears to have been ignored
+apiclient -u /os
 
-# The ephemeral array and the bind
+# The ephemeral array
 apiclient ephemeral-storage list-disks
-apiclient exec admin findmnt /mnt/k8s-disks
+apiclient ephemeral-storage list-dirs
 ```
 
 An empty `settings.kernel.hugepages` on a node that should have it is the
-signature of a Bottlerocket older than 1.64.0, not of a Terraform problem.
+signature of a Bottlerocket older than 1.64.0, not of a Terraform problem. An
+empty `settings.kubernetes` means the EKS-merged cluster block never landed,
+which is a node that boots perfectly and never joins.
+
+For anything needing the actual filesystem or journal, take the shell:
+
+```sh
+enter-admin-container
+# then, as root:
+cat /sys/kernel/mm/transparent_hugepage/enabled
+findmnt /mnt/k8s-disks
+journalctl -u kubelet --no-pager -n 100
+```
+
+`apiclient exec admin <cmd>` does the same in one line, but only once the admin
+container is running, so `enter-admin-container` (or
+`eks_bottlerocket_admin_ssh_keys`) has to come first.
 
 ## No internet egress
 
@@ -187,3 +248,19 @@ keys, because `root.json` is baked into the AMI at
 `/usr/share/updog/root.json`, but it is a recurring job: the upstream
 `timestamp.json` expires about eleven days out, and a stalled mirror reports an
 expired repo.
+
+## Harmless boot-log noise
+
+Two lines appear in the EC2 **System log** on every node and are not a failure:
+
+```
+host-containers@control[...]: Error: Inspector API error 400: {"code":"ValidationException","message":"Resource ineligible"}
+host-containers@control[...]: Inspector SBOM upload failed, continuing with container startup
+```
+
+The control container tries to push an SBOM to Amazon Inspector and the
+instance is not enrolled for it. The message says what happens next. A boot
+that reached `Reached target Bottlerocket final configuration complete` and
+`Started Kubelet` applied its settings and started the kubelet; whether the
+kubelet then *joined* is a separate question the console log cannot answer,
+because kubelet logs to journald.
