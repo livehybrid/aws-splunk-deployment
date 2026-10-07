@@ -557,13 +557,44 @@ variable "eks_bottlerocket_admin_ssh_keys" {
     avoids a private key anyone has to hold. Public keys only; they land in EC2
     user data, which is readable by anyone with ec2:DescribeInstanceAttribute.
 
+    Prefer eks_bottlerocket_admin_ec2_instance_connect to this where you can:
+    it needs no long-lived key in user data at all. The two can be set
+    together; they are independent sshd auth paths in the admin container's
+    start_admin.sh, not alternatives.
+
     ⚠ This is a real reduction in the security posture that makes Bottlerocket
     worth choosing: it puts an sshd on every Bottlerocket node. Leave it empty
-    unless the tunnel is actually needed, and prefer narrowing it to the groups
-    you jump through. AL2023 groups ignore it entirely.
+    unless the tunnel is actually needed. AL2023 groups ignore it entirely.
   EOT
   type        = list(string)
   default     = []
+}
+
+variable "eks_bottlerocket_admin_ec2_instance_connect" {
+  description = <<-EOT
+    Enable the Bottlerocket admin host container with EC2 Instance Connect
+    rather than a static key, by setting its AuthorizedKeysCommand to the
+    admin container's bundled eic_run_authorized_keys. Access is then gated on
+    the IAM action ec2-instance-connect:SendSSHPublicKey:
+
+      aws ec2-instance-connect send-ssh-public-key --instance-id <id> \
+        --instance-os-user ec2-user --ssh-public-key file://~/.ssh/id_ed25519.pub
+      ssh -D 1080 -o ProxyCommand="aws ssm start-session --target %h \
+        --document-name AWS-StartSSHSession --parameters portNumber=%p" ec2-user@<id>
+
+    Better than eks_bottlerocket_admin_ssh_keys for a jump host: the pushed key
+    is ephemeral (about 60 seconds), nothing long-lived sits in user data, and
+    adding or removing a person is an IAM change rather than a node roll.
+
+    Needs no node IAM change (SendSSHPublicKey is granted to YOUR principal,
+    not the instance), but the admin container does need IMDS to validate the
+    signed key, which the hop limit of 2 on these node groups already allows.
+
+    Still enables an sshd on every Bottlerocket node, so the caveat on
+    eks_bottlerocket_admin_ssh_keys applies here too.
+  EOT
+  type        = bool
+  default     = false
 }
 
 variable "eks_node_groups" {

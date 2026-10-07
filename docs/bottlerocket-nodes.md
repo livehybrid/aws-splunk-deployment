@@ -154,33 +154,56 @@ full shell on demand without any of the settings below.
 ### Re-enabling SSH for a jump host
 
 The reason to want SSH back is usually tunnelling to a private or
-CIDR-restricted EKS API, which is what `k8s_proxy_url` consumes. Set:
+CIDR-restricted EKS API, which is what `k8s_proxy_url` consumes. Two ways, and
+they compose:
+
+**EC2 Instance Connect (preferred).**
+
+```hcl
+eks_bottlerocket_admin_ec2_instance_connect = true
+```
+
+The admin container image bundles `ec2-instance-connect`, so this just points
+sshd's `AuthorizedKeysCommand` at it. Nothing long-lived goes into user data,
+the pushed key expires in about 60 seconds, and who may connect becomes an IAM
+question rather than a node roll:
+
+```sh
+aws ec2-instance-connect send-ssh-public-key --instance-id <id> \
+  --instance-os-user ec2-user --ssh-public-key file://~/.ssh/id_ed25519.pub
+ssh -D 1080 -o ProxyCommand="aws ssm start-session --target %h \
+  --document-name AWS-StartSSHSession --parameters portNumber=%p" ec2-user@<id>
+```
+
+You need `ec2-instance-connect:SendSSHPublicKey` on your own principal. The node
+role needs nothing, though the admin container does read IMDS to validate the
+signed key, which the hop limit of 2 on these node groups already permits.
+
+**A static key.**
 
 ```hcl
 eks_bottlerocket_admin_ssh_keys = ["ssh-ed25519 AAAA... you@example.com"]
 ```
 
-That enables the **admin** host container (off by default) and injects the keys
-into it, putting an sshd on :22 in the host network namespace. The keys go in
-the container's `user-data` rather than via an EC2 key pair, because the
-container reads IMDS only when that user-data is unset: no `key_name` on the
-node groups, and no private key for anyone to hold. Then the familiar form
-works again:
+Useful when you cannot reach the EC2 Instance Connect API, or want a break-glass
+key independent of IAM. Keys go in the container's `user-data` rather than via
+an EC2 key pair, because it reads IMDS only when that user-data is unset: no
+`key_name` on the node groups, and no private key for anyone to hold.
 
-```sh
-ssh -D 1080 -o ProxyCommand="aws ssm start-session --target %h \
-  --document-name AWS-StartSSHSession --parameters portNumber=%p" \
-  ec2-user@<instance-id>
-```
+Either setting enables the admin container. Setting both is valid, not a
+conflict: `start_admin.sh` handles `authorized-keys`, `trusted-user-ca-keys` and
+the EIC command in three separate `if` blocks with no `else`, and only warns
+when none of them is set.
 
 ```hcl
 k8s_proxy_url = "socks5://127.0.0.1:1080"
 ```
 
-Leave the list empty unless you need it. An sshd on every node gives back a
-good part of why Bottlerocket is worth picking, and the no-SSH alternative for
-a single endpoint is `AWS-StartPortForwardingSessionToRemoteHost`, which needs
-no admin container at all.
+Leave both off unless you need the tunnel. An sshd on every node gives back a
+good part of why Bottlerocket is worth picking, and for a single endpoint
+`AWS-StartPortForwardingSessionToRemoteHost` tunnels with no admin container at
+all. It forwards one TCP port rather than offering a SOCKS proxy, so it suits a
+direct `kubectl` more than it suits `k8s_proxy_url`.
 
 ## Checking it worked
 

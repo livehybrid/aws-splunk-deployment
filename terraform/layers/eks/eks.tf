@@ -142,33 +142,52 @@ locals {
   EOT
 
   # Admin host container, for the SSH jump-host route to a private or
-  # CIDR-restricted EKS API (see eks_bottlerocket_admin_ssh_keys).
+  # CIDR-restricted EKS API (see eks_bottlerocket_admin_ssh_keys and
+  # eks_bottlerocket_admin_ec2_instance_connect).
   #
   # Bottlerocket ships NO sshd and no shell, so SSH-over-SSM
   # (AWS-StartSSHSession) has nothing to connect to and simply HANGS: that
   # document only proxies TCP to :22. Enabling the admin container puts an sshd
   # on :22 in the host network namespace, which makes it work again.
   #
-  # Keys go in user-data rather than via an EC2 key pair: the container reads
-  # IMDS (the instance's key pair) ONLY when its user-data is unset, so this way
-  # the node groups need no key_name and nobody has to hold a private key. The
-  # JSON shape is the admin container's own ("Authenticating with the Admin
-  # Container" in bottlerocket-admin-container).
+  # TWO INDEPENDENT AUTH PATHS, and they compose. start_admin.sh handles
+  # authorized-keys, trusted-user-ca-keys and the EIC AuthorizedKeysCommand in
+  # three separate ifs with no else, so setting both is valid; it only warns
+  # when none of them is present.
+  #
+  # Keys (when used) go in the container's user-data rather than via an EC2 key
+  # pair: it reads IMDS ONLY when that user-data is unset, so this needs no
+  # key_name on the node groups and no private key for anyone to hold.
   #
   # `source` is deliberately NOT set, so the image keeps the variant default of
   # the regional private registry (328549459982.dkr.ecr.<region>.amazonaws.com),
   # which the existing ECR endpoints already reach with no internet egress.
-  #
+  bottlerocket_admin_enabled = length(var.eks_bottlerocket_admin_ssh_keys) > 0 || var.eks_bottlerocket_admin_ec2_instance_connect
+
+  bottlerocket_admin_user_data = {
+    ssh = merge(
+      length(var.eks_bottlerocket_admin_ssh_keys) > 0 ? {
+        "authorized-keys" = var.eks_bottlerocket_admin_ssh_keys
+      } : {},
+      # Exact strings matter: start_admin.sh only counts this as EIC when the
+      # command starts with this path AND the user is "ec2-instance-connect".
+      var.eks_bottlerocket_admin_ec2_instance_connect ? {
+        "authorized-keys-command"      = "/opt/aws/bin/eic_run_authorized_keys %u %f"
+        "authorized-keys-command-user" = "ec2-instance-connect"
+      } : {},
+    )
+  }
+
   # Built unconditionally and selected below: a heredoc cannot be the true arm
   # of a ternary (the terminator ends the expression before the colon).
   bottlerocket_admin_block = <<-EOT
 
     [settings.host-containers.admin]
     enabled = true
-    user-data = "${base64encode(jsonencode({ ssh = { "authorized-keys" = var.eks_bottlerocket_admin_ssh_keys } }))}"
+    user-data = "${base64encode(jsonencode(local.bottlerocket_admin_user_data))}"
   EOT
 
-  bottlerocket_admin_settings = length(var.eks_bottlerocket_admin_ssh_keys) > 0 ? local.bottlerocket_admin_block : ""
+  bottlerocket_admin_settings = local.bottlerocket_admin_enabled ? local.bottlerocket_admin_block : ""
 
   # Per group, because the NVMe block is conditional. AL2023 groups get a value
   # too; it is simply never passed to the module.
